@@ -558,6 +558,14 @@
 					"website":	"https://github.com/stamparm/maltrail",
 					"url":		"https://raw.githubusercontent.com/stamparm/maltrail/master/trails/static/mass_scanner.txt",
 					"header":	"Maltrail_Scanners_All"
+				},
+				{
+					"feed":		"Whatoblock - Industry scanners and botnet C2",
+					"website":	"https://whatoblock.com/",
+					"url":		"https://api.whatoblock.com/v1/blocklists/_FEED_CODE_/feed?apiKey=_API_KEY_",
+					"register":	"https://dash.whatoblock.com/blocklists/new?tool=pf",
+					"info":		"Subscription feed with a free sample. Create a pfSense feed in the Whatoblock dashboard, then replace _FEED_CODE_ and _API_KEY_ with the values it shows.",
+					"header":	"Whatoblock"
 				}
 			]
 		},
