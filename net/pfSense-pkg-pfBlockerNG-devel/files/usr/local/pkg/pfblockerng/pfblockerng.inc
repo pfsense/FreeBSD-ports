@@ -5313,7 +5313,8 @@ function pfb_collect_localhosts() {
 function pfb_daemon_filterlog() {
 	global $pfb;
 
-	// ASN Reporting - cached setting
+	// ASN Reporting - cached setting (default also used when only an ASN token is set)
+	$asn_cache = '-24 hours';
 	if ($pfb['asn_reporting'] != 'disabled') {
 		switch ($pfb['asn_reporting']) {
 			case '1hour':
@@ -5329,7 +5330,7 @@ function pfb_daemon_filterlog() {
 				$asn_cache = '-24 hours';
 				break;
 			case 'week':
-				$asn_cache = '-1 week';
+				$asn_cache = '-7 days';	// SQLite has no 'week' modifier: '-1 week' returns NULL and nothing is purged
 				break;
 			default:
 				$asn_cache = '-24 hours';
@@ -5646,6 +5647,12 @@ function pfb_daemon_filterlog() {
 								$stmt->bindValue(':geoip', $geoip, SQLITE3_TEXT);
 								$stmt->bindValue(':resolved_host', $resolved_host, SQLITE3_TEXT);
 								$stmt->execute();
+
+								// Keep the IP cache bounded to the newest 100k hosts (it had no expiry)
+								$ipcache_inserts = ($ipcache_inserts ?? 0) + 1;
+								if ($ipcache_inserts % 1000 == 0) {
+									$db_handle->exec("DELETE FROM ipcache WHERE rowid <= (SELECT MAX(rowid) FROM ipcache) - 100000;");
+								}
 							}
 						}
 						pfb_close_sqlite($db_handle);
@@ -6241,7 +6248,9 @@ function pfb_open_sqlite($table, $message) {
 	} elseif ($table == 5) {
 		$database	= $pfb['asn_cache'];
 		$db_table	= 'asncache';
-		$db_create	= "CREATE TABLE IF NOT EXISTS asncache ( asn TEXT, host TEXT, timestamp TEXT );";
+		$db_create	= "CREATE TABLE IF NOT EXISTS asncache ( asn TEXT, host TEXT, timestamp TEXT );"
+				. "CREATE INDEX IF NOT EXISTS asncache_host ON asncache ( host );"
+				. "CREATE INDEX IF NOT EXISTS asncache_timestamp ON asncache ( timestamp );";
 	} elseif ($table == 6) {
 		$database	= $pfb['dnsbl_resolver'];
 		$db_table	= 'stats';
@@ -6249,7 +6258,8 @@ function pfb_open_sqlite($table, $message) {
 	} elseif ($table == 7) {
 		$database	= $pfb['ip_cache'];
 		$db_table	= 'ipcache';
-		$db_create      = "CREATE TABLE IF NOT EXISTS ipcache ( host TEXT, q0 TEXT, q1 TEXT, geoip TEXT, resolved_host TEXT );";
+		$db_create      = "CREATE TABLE IF NOT EXISTS ipcache ( host TEXT, q0 TEXT, q1 TEXT, geoip TEXT, resolved_host TEXT );"
+				. "CREATE INDEX IF NOT EXISTS ipcache_host ON ipcache ( host );";
 	}
 
 	try {
@@ -6269,6 +6279,16 @@ function pfb_open_sqlite($table, $message) {
 	}
 
 	if ($db_handle) {
+
+		// Validate and create the schema only once per process and database file. The filterlog daemon
+		// opens the caches for every log line; a full integrity_check per open made it fall behind.
+		// The file inode is part of the key, so a cache file deleted and recreated by pfBlockerNG is set up again.
+		static $sqlite_ready = array();
+		clearstatcache(TRUE, $database);
+		$ready_key = "{$database}|{$db_table}|" . @fileinode($database);
+		if (isset($sqlite_ready[$ready_key])) {
+			return $db_handle;
+		}
 
 		// Validate database integrity
 		$validate = $pfb_validate = FALSE;
@@ -6307,6 +6327,8 @@ function pfb_open_sqlite($table, $message) {
 			@chown($database, 'unbound');
 			@chgrp($database, 'unbound');
 		}
+		clearstatcache(TRUE, $database);
+		$sqlite_ready["{$database}|{$db_table}|" . @fileinode($database)] = TRUE;
 		return $db_handle;
 	}
 	return FALSE;
