@@ -27,6 +27,33 @@ require_once("notices.inc");
 
 define('LOG_PREFIX_PKG_SERVICEWATCHDOG', 'Service Watchdog');
 
+/*
+ * Returns true while a package operation is in progress: pfSense-upgrade
+ * holds its lock file for every package install, upgrade, reinstall or
+ * removal, and needs_package_sync marks a pending reinstall of all packages.
+ */
+function servicewatchdog_package_operation_running() {
+	if (file_exists(g_get('conf_path') . '/needs_package_sync')) {
+		return true;
+	}
+
+	$lockfile = g_get('tmp_path') . '/' . g_get('product_name') .
+	    '-upgrade.lock';
+	$fp = @fopen($lockfile, 'r');
+	if ($fp === false) {
+		/* No lock file: nothing is running. */
+		return false;
+	}
+	/* pfSense-upgrade holds an exclusive lock (lockf(1)) while it runs. */
+	$running = !flock($fp, LOCK_SH | LOCK_NB);
+	if (!$running) {
+		flock($fp, LOCK_UN);
+	}
+	fclose($fp);
+
+	return $running;
+}
+
 function servicewatchdog_service_matches($svc1, $svc2) {
 	/* If the arrays are equal, it must be the same service. */
 	if ($svc1 == $svc2) {
