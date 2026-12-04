@@ -27,5 +27,14 @@ if (platform_booting()) {
 	return;
 }
 
+/*
+ * Do nothing while packages are installed, upgraded or removed. The package
+ * system stops services during these operations and starts them again when
+ * it is done.
+ */
+if (servicewatchdog_package_operation_running()) {
+	return;
+}
+
 servicewatchdog_check_services();
 ?>
