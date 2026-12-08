@@ -1,0 +1,5 @@
+TIMESTAMP = 1796668890
+SHA256 (dnscrypt-proxy-freebsd_amd64-2.1.21.tar.gz) = ede287fefbe43a5997409c2f58dad41c70a0ec36fd3687fc98cba136d9caf144
+SIZE (dnscrypt-proxy-freebsd_amd64-2.1.21.tar.gz) = 5021596
+SHA256 (dnscrypt-proxy-freebsd_arm64-2.1.21.tar.gz) = 8b8e108cdd2854ed47a672b89900e410865741f5373fed6a70184d1f8a8404cc
+SIZE (dnscrypt-proxy-freebsd_arm64-2.1.21.tar.gz) = 4493765
