@@ -54,7 +54,8 @@ try {
 				$level = str_starts_with($result, 'UNCHANGED:') ? 'debug' : 'notice';
 				dgpd_log($level, 'Reconciliation completed',
 					['generation' => $processed, 'result' => $result]);
-				if (str_starts_with($result, 'RENUMBERED:') || str_starts_with($result, 'STALE:')) {
+				if (str_starts_with($result, 'RENUMBERED:') || str_starts_with($result, 'RECOVERED:') ||
+				    str_starts_with($result, 'STALE:')) {
 					send_event('service reload packages');
 				}
 				break;

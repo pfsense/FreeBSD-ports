@@ -157,7 +157,9 @@ function dgpd_state(): array {
 	}
 	if (isset($state['pending']) && (!is_array($state['pending']) ||
 	    !in_array($state['pending']['action'] ?? '', ['apply', 'disable', 'enable', 'delete', 'stale', 'restore'], true) ||
-	    !isset($state['assignments'][$state['pending']['interface'] ?? '']))) {
+	    !isset($state['assignments'][$state['pending']['interface'] ?? '']) ||
+	    (isset($state['pending']['origin']) &&
+	    !in_array($state['pending']['origin'], ['manual', 'automatic'], true)))) {
 		throw new RuntimeException(gettext('Malformed DGPD pending operation'));
 	}
 	return $state;
@@ -177,7 +179,8 @@ function dgpd_verified_assignments(array $state): array {
 	foreach ($state['assignments'] ?? [] as $interface => $assignment) {
 		if (($pending['interface'] ?? '') === $interface) {
 			$previous = $pending['previous'] ?? null;
-			if (is_array($previous) && ($previous['status'] ?? 'active') === 'active') {
+			if (($pending['previous_stale'] ?? '') !== 'on' && is_array($previous) &&
+			    ($previous['status'] ?? 'active') === 'active') {
 				$verified[$interface] = $previous;
 			}
 			continue;
@@ -929,7 +932,7 @@ function dgpd_revoke_assignment_leases(int $subnet, array $assignment): int {
 
 /* Persist intent and native fields together, then use pfSense's dirty/apply flow. */
 function dgpd_transition(string $interface, string $action, ?array $requested, bool $take_ownership,
-    bool $confirm_revoke = false): string {
+    bool $confirm_revoke = false, bool $automatic = false): string {
 	if (!in_array($action, ['apply', 'disable', 'enable', 'delete', 'stale'], true)) {
 		throw new RuntimeException(gettext('Unsupported DGPD action'));
 	}
@@ -998,7 +1001,13 @@ function dgpd_transition(string $interface, string $action, ?array $requested, b
 				$revoked = dgpd_revoke_assignment_leases($target['subnet_id'], $owned);
 			}
 		} elseif ($owned !== null && ($status === 'active' || $action === 'delete') && $action !== 'stale') {
-			dgpd_guard_assignment_leases($target['subnet_id'], $owned);
+			$obsolete_automatic = $automatic && $action === 'apply' &&
+				($owned['upstream'] ?? '') !== ($requested['upstream'] ?? '');
+			if ($obsolete_automatic) {
+				dgpd_revoke_assignment_leases($target['subnet_id'], $owned);
+			} else {
+				dgpd_guard_assignment_leases($target['subnet_id'], $owned);
+			}
 		}
 		/* Re-read evidence immediately before the persistent mutation. */
 		if ($action === 'apply' || $action === 'enable') {
@@ -1018,15 +1027,20 @@ function dgpd_transition(string $interface, string $action, ?array $requested, b
 				config_del_path("dhcpdv6/{$interface}/{$key}");
 			}
 		}
-		$state['pending'] = ['interface' => $interface, 'action' => $action];
+		$state['pending'] = ['interface' => $interface, 'action' => $action,
+			'origin' => $automatic ? 'automatic' : 'manual'];
 		if ($owned !== null) {
 			$state['pending']['previous'] = $owned;
+			if (($action === 'apply' && ($owned['upstream'] ?? '') !== ($requested['upstream'] ?? '')) ||
+			    ($automatic && $action === 'stale')) {
+				$state['pending']['previous_stale'] = 'on';
+			}
 		}
 		if ($action === 'apply') {
 			$requested['status'] = 'active';
 			$state['assignments'][$interface] = $requested;
 		}
-		$state['schema'] = '4';
+		$state['schema'] = '5';
 		/* Keep ownership until the native apply and runtime verification complete. */
 		dgpd_save($state, "DGPD: queue native PD change on {$interface}");
 		mark_subsystem_dirty('dhcpd6');
@@ -1086,7 +1100,8 @@ function dgpd_restore_assignment(string $interface): string {
 		foreach (dgpd_fields($validated) as $key => $value) {
 			config_set_path("dhcpdv6/{$interface}/{$key}", $value);
 		}
-		$state['pending'] = ['interface' => $interface, 'action' => 'restore', 'previous' => $owned];
+		$state['pending'] = ['interface' => $interface, 'action' => 'restore',
+			'origin' => 'manual', 'previous' => $owned];
 		dgpd_save($state, "DGPD: queue restoration of saved assignment on {$interface}");
 		mark_subsystem_dirty('dhcpd6');
 	} finally {
@@ -1099,7 +1114,7 @@ function dgpd_restore_assignment(string $interface): string {
 }
 
 /* Re-stage the complete saved intent after an interrupted or overwritten native edit. */
-function dgpd_recover_pending(): string {
+function dgpd_recover_pending(bool $automatic = false): string {
 	$lock = lock('dgpd', LOCK_EX | LOCK_NB);
 	if (!$lock) {
 		throw new RuntimeException(gettext('DGPD is busy; retry the action'));
@@ -1117,6 +1132,9 @@ function dgpd_recover_pending(): string {
 		if (!is_array($pending) || !is_string($pending['interface'] ?? null)) {
 			throw new RuntimeException(gettext('No pending DGPD operation to recover'));
 		}
+		if ($automatic && ($pending['origin'] ?? 'manual') !== 'automatic') {
+			return 'PENDING: manual activation required';
+		}
 		$interface = $pending['interface'];
 		$action = (string)($pending['action'] ?? '');
 		$owned = $state['assignments'][$interface] ?? null;
@@ -1128,16 +1146,44 @@ function dgpd_recover_pending(): string {
 		if ($restoring) {
 			$live = dgpd_live();
 			$target = dgpd_target($interface, $live);
-			$report = dgpd_allocator($interface);
-			dgpd_sources($interface, $report);
-			$validated = dgpd_validate_assignment($owned, $report);
-			dgpd_check_blocks($validated, $report, $owned, $target['subnet_id']);
+			$report = dgpd_reserve_report(dgpd_allocator($interface, true, true), $state, $interface);
+			$sources = dgpd_sources($interface, $report);
+			$current_upstream = $sources['upstream']['prefix'] . '/' . $sources['upstream']['prefix_len'];
+			if (($owned['upstream'] ?? '') !== $current_upstream) {
+				$candidates = $report['candidates'][$interface][(string)$owned['prefix_len']]['prefixes'] ?? [];
+				if (!$candidates) {
+					$state['pending']['action'] = 'stale';
+					$state['pending']['previous_stale'] = 'on';
+					$fields = [];
+					$restoring = false;
+				} else {
+					[$prefix] = explode('/', $candidates[0], 2);
+					$validated = dgpd_validate_assignment(['interface' => $interface,
+						'prefix' => $prefix, 'prefix_len' => (string)$owned['prefix_len'],
+						'delegated_len' => (string)$owned['delegated_len']], $report);
+					dgpd_check_blocks($validated, $report, $owned, $target['subnet_id']);
+					unset($validated['normalized_from']);
+					$validated['status'] = 'active';
+					$state['assignments'][$interface] = $validated;
+					$state['pending']['action'] = 'apply';
+					$state['pending']['previous_stale'] = 'on';
+					$owned = $validated;
+					$fields = dgpd_fields($validated);
+				}
+				$previous = $state['pending']['previous'] ?? null;
+				if (is_array($previous) && ($previous['status'] ?? 'active') === 'active') {
+					dgpd_revoke_assignment_leases($target['subnet_id'], $previous);
+				}
+			} else {
+				$validated = dgpd_validate_assignment($owned, $report);
+				dgpd_check_blocks($validated, $report, $owned, $target['subnet_id']);
+				$fields = dgpd_fields($validated);
+			}
 			foreach ($state['assignments'] as $other => $assignment) {
-				if ($other !== $interface && dgpd_overlap($validated, $assignment)) {
+				if ($restoring && $other !== $interface && dgpd_overlap($owned, $assignment)) {
 					throw new RuntimeException(gettext('Saved assignment overlaps another DGPD assignment'));
 				}
 			}
-			$fields = dgpd_fields($validated);
 		}
 		foreach (['pdprefix', 'pdprefixlen', 'pddellen'] as $key) {
 			if (isset($fields[$key])) {
@@ -1146,7 +1192,8 @@ function dgpd_recover_pending(): string {
 				config_del_path("dhcpdv6/{$interface}/{$key}");
 			}
 		}
-		dgpd_save($state, "DGPD: re-stage pending {$action} on {$interface}");
+		$recovered_action = $state['pending']['action'];
+		dgpd_save($state, "DGPD: re-stage pending {$recovered_action} on {$interface}");
 		mark_subsystem_dirty('dhcpd6');
 	} finally {
 		if ($native_lock) {
@@ -1154,7 +1201,8 @@ function dgpd_recover_pending(): string {
 		}
 		unlock($lock);
 	}
-	return gettext('Save Settings restored; pending intent and ownership are retained.');
+	return $automatic ? 'AUTOMATIC: pending operation restored' :
+		gettext('Save Settings restored; pending intent and ownership are retained.');
 }
 
 /* Compare the owned native fields and runtime pool, ignoring unrelated pools. */
@@ -1278,8 +1326,13 @@ function dgpd_reconcile(bool $preflight = false, bool $after_reload = false): st
 			if (isset($pending['previous']) && in_array($pending['action'], ['apply', 'enable', 'stale'], true) &&
 			    ($pending['action'] === 'stale' ||
 			    dgpd_fields($pending['previous']) !== dgpd_fields($state['assignments'][$pending['interface']]))) {
+				$notice_old = $pending['previous']['prefix'] . '/' . $pending['previous']['prefix_len'];
+				if (($state['notice']['interface'] ?? '') === $pending['interface'] &&
+				    is_string($state['notice']['old'] ?? null) && $state['notice']['old'] !== '') {
+					$notice_old = $state['notice']['old'];
+				}
 				$state['notice'] = ['interface' => $pending['interface'],
-					'old' => $pending['previous']['prefix'] . '/' . $pending['previous']['prefix_len'],
+					'old' => $notice_old,
 					'new' => $pending['action'] === 'stale' ? '' :
 						$state['assignments'][$pending['interface']]['prefix'] . '/' . $state['assignments'][$pending['interface']]['prefix_len']];
 			}
@@ -1317,13 +1370,18 @@ function dgpd_sync_native_ownership(): string {
 
 /* Reconcile native ownership first, then an upstream change, or safely mark stale. */
 function dgpd_renumber(): string {
+	$state = dgpd_state();
+	if (isset($state['pending'])) {
+		if (($state['pending']['origin'] ?? 'manual') !== 'automatic') {
+			return 'PENDING: manual activation required';
+		}
+		dgpd_recover_pending(true);
+		$recovered = dgpd_state()['pending']['action'] ?? '';
+		return ($recovered === 'stale' ? 'STALE: ' : 'RECOVERED: ') . dgpd_native_apply();
+	}
 	$ownership = dgpd_sync_native_ownership();
 	if ($ownership !== 'MATCHED') {
 		return $ownership;
-	}
-	$state = dgpd_state();
-	if (isset($state['pending'])) {
-		return 'PENDING';
 	}
 	foreach ($state['assignments'] as $interface => $assignment) {
 		if (($assignment['status'] ?? 'active') !== 'active') {
@@ -1335,22 +1393,19 @@ function dgpd_renumber(): string {
 		if ($current === ($assignment['upstream'] ?? '')) {
 			continue;
 		}
-		try {
-			$candidates = $report['candidates'][$interface][(string)$assignment['prefix_len']]['prefixes'] ?? [];
-			if (!$candidates) {
-				throw new RuntimeException(gettext('No collision-free replacement pool'));
-			}
-			[$prefix] = explode('/', $candidates[0], 2);
-			$requested = ['interface' => $interface, 'prefix' => $prefix,
-				'prefix_len' => (string)$assignment['prefix_len'],
-				'delegated_len' => (string)$assignment['prefix_len']];
-			dgpd_transition($interface, 'apply', $requested, true);
-			return 'RENUMBERED: ' . dgpd_native_apply();
-		} catch (Throwable $error) {
+		$candidates = $report['candidates'][$interface][(string)$assignment['prefix_len']]['prefixes'] ?? [];
+		if (!$candidates) {
 			/* An obsolete pool must not remain active after an unresolvable upstream change. */
-			dgpd_transition($interface, 'stale', null, true);
-			return 'STALE: ' . dgpd_native_apply() . '; ' . $error->getMessage();
+			dgpd_transition($interface, 'stale', null, true, false, true);
+			return 'STALE: ' . dgpd_native_apply() . '; ' .
+				gettext('No collision-free replacement pool');
 		}
+		[$prefix] = explode('/', $candidates[0], 2);
+		$requested = ['interface' => $interface, 'prefix' => $prefix,
+			'prefix_len' => (string)$assignment['prefix_len'],
+			'delegated_len' => (string)$assignment['delegated_len']];
+		dgpd_transition($interface, 'apply', $requested, true, false, true);
+		return 'RENUMBERED: ' . dgpd_native_apply();
 	}
 	return dgpd_reconcile();
 }

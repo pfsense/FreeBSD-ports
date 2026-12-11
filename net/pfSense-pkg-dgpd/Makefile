@@ -3,6 +3,7 @@
 
 PORTNAME=	pfSense-pkg-dgpd
 PORTVERSION=	1.0.0
+PORTREVISION=	1
 CATEGORIES=	net
 MASTER_SITES=	# empty
 DISTFILES=	# empty
