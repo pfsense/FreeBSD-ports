@@ -245,6 +245,10 @@ function wg_service_cli_start($serialize = true) {
 
 		fwrite(STDERR, "{$s(gettext('done.'))}\n");
 
+		// No daemon keeps running in this code path: release the lock
+		// and remove the PID file, or the service looks running after boot.
+		wg_deregister_service_env();
+
 		return $ret_code;
 	}
 
@@ -389,7 +393,7 @@ function wg_register_service_env($close_fdio = false) {
 
 	wg_deregister_service_env();
 
-	if ($h_lock = fopen($wgg['pid_path'], 'a+')) {
+	if ($h_lock = fopen($wgg['pid_path'], 'a+e')) {
 		flock($h_lock, LOCK_EX);
 		ftruncate($h_lock, 0);
 		fseek($h_lock, 0, 0);
